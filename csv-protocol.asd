@@ -1,7 +1,7 @@
 (defsystem "csv-protocol"
   :version "0.1.0"
   :description "CLOS CSV encode/decode for cl-stack (RFC 4180 dialects); implements serdes-protocol :csv / :tsv"
-  :author "egao1980"
+  :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ("babel" "serdes-protocol")
   :serial t
