@@ -1,5 +1,5 @@
 (defsystem "csv-protocol"
-  :version "0.1.0"
+  :version "0.2.0"
   :description "CLOS CSV encode/decode for cl-stack (RFC 4180 dialects); implements serdes-protocol :csv / :tsv"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -22,7 +22,8 @@
                (:file "dialect-test")
                (:file "codec-test")
                (:file "stream-test")
-               (:file "serdes-test"))
+               (:file "serdes-test")
+               (:file "hardening-test"))
   :perform (test-op (o c)
              (unless (symbol-call :rove :run c)
                (error "tests failed for ~A" (component-name c)))))

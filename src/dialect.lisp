@@ -17,7 +17,12 @@
    (line-terminator :initarg :line-terminator
                     :initform (coerce '(#\Return #\Newline) 'string)
                     :reader csv-dialect-line-terminator)
-   (quoting :initarg :quoting :initform :minimal :reader csv-dialect-quoting))
+   (quoting :initarg :quoting :initform :minimal :reader csv-dialect-quoting)
+   (formula-escape :initarg :formula-escape :initform nil
+                   :reader csv-dialect-formula-escape
+                   :documentation "Writer only. True: a non-numeric field that starts
+with = + - @ Tab or CR is written as ' plus the field, quoted (OWASP CSV
+Injection). NIL (default): fields are written as they are."))
   (:documentation "Python csv.Dialect-shaped wire settings. Not sql-query-csv:csv-dialect."))
 
 (defun register-dialect (name dialect)
@@ -75,7 +80,8 @@
                              (double-quote nil double-quote-p)
                              (skip-initial-space nil skip-initial-space-p)
                              (line-terminator nil line-terminator-p)
-                             (quoting nil quoting-p))
+                             (quoting nil quoting-p)
+                             (formula-escape nil formula-escape-p))
   (make-instance 'csv-dialect
                  :name (if name-p name (csv-dialect-name base))
                  :delimiter (if delimiter-p delimiter (csv-dialect-delimiter base))
@@ -88,17 +94,18 @@
                  :line-terminator (if line-terminator-p
                                       line-terminator
                                       (csv-dialect-line-terminator base))
-                 :quoting (if quoting-p quoting (csv-dialect-quoting base))))
+                 :quoting (if quoting-p quoting (csv-dialect-quoting base))
+                 :formula-escape (if formula-escape-p
+                                     formula-escape
+                                     (csv-dialect-formula-escape base))))
 
-(defun resolve-csv-dialect (designator &key (delimiter nil delimiter-p)
-                                         (quote-char nil quote-char-p)
-                                         (escape-char nil escape-char-p)
-                                         (double-quote nil double-quote-p)
-                                         (skip-initial-space nil skip-initial-space-p)
-                                         (line-terminator nil line-terminator-p)
-                                         (quoting nil quoting-p)
-                                         (name nil name-p))
+(defun resolve-csv-dialect (designator &rest overrides
+                            &key delimiter quote-char escape-char double-quote
+                              skip-initial-space line-terminator quoting formula-escape
+                              name)
   "Resolve DESIGNATOR (NIL / keyword / CSV-DIALECT) plus optional slot overrides."
+  (declare (ignore delimiter quote-char escape-char double-quote skip-initial-space
+                   line-terminator quoting formula-escape name))
   (let* ((base (cond
                  ((null designator)
                   (let ((fallback *csv-dialect*))
@@ -113,48 +120,21 @@
                  (t (error 'csv-error
                            :message (format nil "not a CSV dialect designator: ~S"
                                             designator)))))
-         (overridden (or delimiter-p quote-char-p escape-char-p double-quote-p
-                         skip-initial-space-p line-terminator-p quoting-p name-p))
-         (dialect (if overridden
-                      (%copy-dialect
-                       base
-                       :name (if name-p name (csv-dialect-name base))
-                       :delimiter (if delimiter-p delimiter (csv-dialect-delimiter base))
-                       :quote-char (if quote-char-p quote-char (csv-dialect-quote-char base))
-                       :escape-char (if escape-char-p escape-char
-                                        (csv-dialect-escape-char base))
-                       :double-quote (if double-quote-p double-quote
-                                         (csv-dialect-double-quote base))
-                       :skip-initial-space (if skip-initial-space-p
-                                               skip-initial-space
-                                               (csv-dialect-skip-initial-space base))
-                       :line-terminator (if line-terminator-p
-                                            line-terminator
-                                            (csv-dialect-line-terminator base))
-                       :quoting (if quoting-p quoting (csv-dialect-quoting base)))
+         (dialect (if overrides
+                      (apply #'%copy-dialect base overrides)
                       base)))
     (%validate-dialect dialect)))
 
-(defun make-csv-dialect (&key (from nil from-p)
-                           (name nil name-p)
-                           (delimiter nil delimiter-p)
-                           (quote-char nil quote-char-p)
-                           (escape-char nil escape-char-p)
-                           (double-quote nil double-quote-p)
-                           (skip-initial-space nil skip-initial-space-p)
-                           (line-terminator nil line-terminator-p)
-                           (quoting nil quoting-p))
+(defun make-csv-dialect (&rest overrides
+                         &key (from nil from-p) name delimiter quote-char escape-char
+                           double-quote skip-initial-space line-terminator quoting
+                           formula-escape)
   "Copy FROM (default *CSV-DIALECT*) and apply slot overrides."
-  (apply #'resolve-csv-dialect
-         (if from-p from *csv-dialect*)
-         (append (when name-p (list :name name))
-                 (when delimiter-p (list :delimiter delimiter))
-                 (when quote-char-p (list :quote-char quote-char))
-                 (when escape-char-p (list :escape-char escape-char))
-                 (when double-quote-p (list :double-quote double-quote))
-                 (when skip-initial-space-p (list :skip-initial-space skip-initial-space))
-                 (when line-terminator-p (list :line-terminator line-terminator))
-                 (when quoting-p (list :quoting quoting)))))
+  (declare (ignore name delimiter quote-char escape-char double-quote
+                   skip-initial-space line-terminator quoting formula-escape))
+  (let ((overrides (copy-list overrides)))
+    (remf overrides :from)
+    (apply #'resolve-csv-dialect (if from-p from *csv-dialect*) overrides)))
 
 (defun %crlf ()
   (coerce '(#\Return #\Newline) 'string))

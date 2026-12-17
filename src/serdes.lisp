@@ -99,7 +99,8 @@
                                             (double-quote nil double-quote-p)
                                             (skip-initial-space nil skip-initial-space-p)
                                             (line-terminator nil line-terminator-p)
-                                            (quoting nil quoting-p))
+                                            (quoting nil quoting-p)
+                                            (formula-escape nil formula-escape-p))
   (%ensure-character-element-type element-type)
   (let* ((overrides (append (when delimiter-p (list :delimiter delimiter))
                             (when quote-char-p (list :quote-char quote-char))
@@ -108,7 +109,8 @@
                             (when skip-initial-space-p
                               (list :skip-initial-space skip-initial-space))
                             (when line-terminator-p (list :line-terminator line-terminator))
-                            (when quoting-p (list :quoting quoting))))
+                            (when quoting-p (list :quoting quoting))
+                            (when formula-escape-p (list :formula-escape formula-escape))))
          (resolved (apply #'resolve-csv-dialect
                           (or dialect
                               (and *csv-backend* (csv-backend-dialect *csv-backend*))
