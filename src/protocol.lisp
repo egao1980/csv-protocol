@@ -38,19 +38,18 @@
               value)))
 
 (defun %plist-p (value)
-  (and (listp value)
+  "A property-list row: even length, every key a keyword. NIL and T are not
+keys, so a positional row such as (NIL \"c\") stays positional."
+  (and (consp value)
        (evenp (length value))
-       (plusp (length value))
        (loop for tail on value by #'cddr
-             for key = (first tail)
-             always (symbolp key))))
+             always (keywordp (first tail)))))
 
-(defun %row-mapping-p (row)
+(defun %row-mapping-p (row &optional (plists t))
+  "ROW is a hash-table, an alist or (with PLISTS) a keyword plist."
   (or (hash-table-p row)
       (%alist-p row)
-      (and (not (stringp row))
-           (listp row)
-           (%plist-p row))))
+      (and plists (%plist-p row))))
 
 (defun %row-keys (row)
   (cond
@@ -97,9 +96,9 @@
                             (type-of value))))
   value)
 
-(defun %row-fields (row header-names)
+(defun %row-fields (row header-names &optional (plists t))
   (cond
-    ((%row-mapping-p row)
+    ((%row-mapping-p row plists)
      (mapcar (lambda (key) (%row-get row key)) header-names))
     ((or (vectorp row) (listp row))
      (let* ((vals (coerce row 'list))
@@ -112,11 +111,11 @@
      (error 'csv-encode-error
             :message (format nil "not a CSV row: ~S" (type-of row))))))
 
-(defun %collect-header-names (rows)
+(defun %collect-header-names (rows plists)
   (let ((seen (make-hash-table :test #'equal))
         (names nil))
     (dolist (row rows)
-      (when (%row-mapping-p row)
+      (when (%row-mapping-p row plists)
         (dolist (key (%row-keys row))
           (unless (gethash key seen)
             (setf (gethash key seen) t)
@@ -129,20 +128,24 @@
        (or (vectorp header) (listp header))))
 
 (defun %prepare-encode (rows header)
+  "Header names, the rows as a list, whether to write the header, and whether
+list rows may be plists: only when the first row is a mapping, so positional
+rows are never read as plists."
   (let* ((row-list (coerce rows 'list))
          (first (first row-list))
+         (plists (and first (%row-mapping-p first)))
          (names (cond
                   ((%explicit-header-p header)
                    (mapcar #'%key-string (coerce header 'list)))
-                  ((and first (%row-mapping-p first))
-                   (%collect-header-names row-list))
+                  (plists
+                   (%collect-header-names row-list plists))
                   (t nil)))
          (emit-header (cond
                         ((null header) nil)
                         ((%explicit-header-p header) t)
                         ((eq header t) (and names t))
                         (t nil))))
-    (values names row-list emit-header)))
+    (values names row-list emit-header plists)))
 
 (defun %header-names-from-record (record dialect)
   (mapcar (lambda (field) (%field-string (coerce-field field dialect))) record))
@@ -201,8 +204,13 @@
                        (double-quote nil double-quote-p)
                        (skip-initial-space nil skip-initial-space-p)
                        (line-terminator nil line-terminator-p)
-                       (quoting nil quoting-p))
-  "Encode a sequence of rows. Returns a string unless STREAM is supplied."
+                       (quoting nil quoting-p)
+                       (formula-escape nil formula-escape-p))
+  "Encode a sequence of rows. Returns a string unless STREAM is supplied.
+Rows are hash-tables, alists or keyword plists (mappings), or vectors and
+lists (positional). List rows are read as plists only when the first row is
+a mapping. FORMULA-ESCAPE true guards against CSV formula injection (see
+CSV-DIALECT-FORMULA-ESCAPE)."
   (let* ((overrides (append (when delimiter-p (list :delimiter delimiter))
                             (when quote-char-p (list :quote-char quote-char))
                             (when escape-char-p (list :escape-char escape-char))
@@ -210,16 +218,17 @@
                             (when skip-initial-space-p
                               (list :skip-initial-space skip-initial-space))
                             (when line-terminator-p (list :line-terminator line-terminator))
-                            (when quoting-p (list :quoting quoting))))
+                            (when quoting-p (list :quoting quoting))
+                            (when formula-escape-p (list :formula-escape formula-escape))))
          (dialect (%resolve-for-call *csv-backend* dialect overrides))
          (rows (%ensure-row-sequence value)))
-    (multiple-value-bind (header-names data-rows emit-header)
+    (multiple-value-bind (header-names data-rows emit-header plists)
         (%prepare-encode rows header)
       (flet ((write-doc (out)
                (when emit-header
                  (write-csv-record out header-names dialect))
                (dolist (row data-rows)
-                 (write-csv-record out (%row-fields row header-names) dialect))))
+                 (write-csv-record out (%row-fields row header-names plists) dialect))))
         (if stream
             (progn
               (write-doc stream)

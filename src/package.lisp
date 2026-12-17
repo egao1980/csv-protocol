@@ -43,6 +43,7 @@
            #:make-csv-input-stream
            #:make-csv-output-stream
            #:csv-event-parser
-           #:make-csv-event-parser))
+           #:make-csv-event-parser
+           #:csv-dialect-formula-escape))
 
 (in-package #:csv-protocol)

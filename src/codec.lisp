@@ -153,16 +153,72 @@
       (%resync-to-next-record stream)
       :skip)))
 
+(defconstant +max-number-length+ 4300
+  "Longest field :NONNUMERIC reads as a number (Python's int_max_str_digits):
+longer digit strings cost quadratic time.")
+
+(defun %digits-end (string start)
+  (or (position-if-not #'digit-char-p string :start start) (length string)))
+
 (defun %try-number (string)
-  (let* ((trimmed (string-trim '(#\Space #\Tab) string)))
-    (when (plusp (length trimmed))
-      (or (ignore-errors (parse-integer trimmed :junk-allowed nil))
-          (let ((*read-eval* nil)
-                (*read-default-float-format* 'double-float))
-            (multiple-value-bind (obj pos)
-                (ignore-errors (read-from-string trimmed))
-              (when (and (numberp obj) (eql pos (length trimmed)))
-                obj)))))))
+  "STRING (spaces and tabs trimmed) as an integer ([+-]digits) or a
+double-float (decimal: [+-]digits[.digits][e[+-]digits], digits on at least
+one side of the point), or NIL. Parsed without the Lisp reader. Values
+outside the double-float range and fields longer than +MAX-NUMBER-LENGTH+
+give NIL."
+  (let* ((s (string-trim '(#\Space #\Tab) string))
+         (n (length s))
+         (i 0)
+         (negative nil))
+    (when (or (zerop n) (> n +max-number-length+))
+      (return-from %try-number nil))
+    (when (find (char s 0) "+-")
+      (setf negative (char= (char s 0) #\-)
+            i 1))
+    (let* ((int-start i)
+           (int-end (%digits-end s i))
+           (frac-start int-end)
+           (frac-end int-end)
+           (point nil)
+           (exponent nil))
+      (when (and (< int-end n) (char= (char s int-end) #\.))
+        (setf point t
+              frac-start (1+ int-end)
+              frac-end (%digits-end s frac-start)))
+      (when (and (= int-start int-end) (= frac-start frac-end))
+        (return-from %try-number nil))
+      (setf i frac-end)
+      (when (and (< i n) (char-equal (char s i) #\e))
+        (let* ((sign-start (1+ i))
+               (digits-start (if (and (< sign-start n) (find (char s sign-start) "+-"))
+                                 (1+ sign-start)
+                                 sign-start))
+               (digits-end (%digits-end s digits-start)))
+          (when (= digits-start digits-end)
+            (return-from %try-number nil))
+          (setf exponent (parse-integer s :start sign-start :end digits-end)
+                i digits-end)))
+      (unless (= i n)
+        (return-from %try-number nil))
+      (if (not (or point exponent))
+          (parse-integer s)
+          (let* ((digits (concatenate 'string
+                                      (subseq s int-start int-end)
+                                      (subseq s frac-start frac-end)))
+                 (mantissa (parse-integer digits))
+                 (scale (- (or exponent 0) (- frac-end frac-start)))
+                 (order (+ scale (length (string-left-trim "0" digits)))))
+            (cond
+              ((zerop mantissa) (if negative -0.0d0 0.0d0))
+              ;; |value| is in [10^(order-1), 10^order): past the double range
+              ;; (about 4.9d-324 to 1.8d308) leave the text as it is.
+              ((or (> order 309) (< order -323)) nil)
+              (t
+               (let ((value (handler-case (float (* mantissa (expt 10 scale)) 1.0d0)
+                              (arithmetic-error () nil))))
+                 (and value
+                      (/= value 0)
+                      (if negative (- value) value))))))))))
 
 (defun coerce-field (field-info dialect)
   (destructuring-bind (string . quoted-p) field-info
@@ -197,14 +253,28 @@
     (:minimal (%needs-minimal-quote-p string dialect))
     (:nonnumeric (not (numberp value)))))
 
+(defun %formula-field-p (value)
+  "VALUE is a non-numeric field a spreadsheet would read as a formula: it
+starts with = + - @ Tab or CR (OWASP CSV Injection)."
+  (and (not (numberp value))
+       (let ((string (%field-string value)))
+         (and (plusp (length string))
+              (find (char string 0)
+                    (coerce (list #\= #\+ #\- #\@ #\Tab #\Return) 'string))))))
+
 (defun write-csv-field (stream value dialect)
-  (let* ((string (%field-string value))
+  (let* ((formula (and (csv-dialect-formula-escape dialect)
+                       (%formula-field-p value)))
+         (string (if formula
+                     (concatenate 'string "'" (%field-string value))
+                     (%field-string value)))
          (quote-char (csv-dialect-quote-char dialect))
          (escape-char (csv-dialect-escape-char dialect))
          (double-quote (csv-dialect-double-quote dialect))
          (delimiter (csv-dialect-delimiter dialect)))
     (cond
-      ((%quote-field-p value string dialect)
+      ((or (and formula quote-char (not (eq (csv-dialect-quoting dialect) :none)))
+           (%quote-field-p value string dialect))
        (write-char quote-char stream)
        (loop for c across string
              do (cond
