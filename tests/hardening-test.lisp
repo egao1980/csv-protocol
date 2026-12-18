@@ -98,3 +98,128 @@
                 (make-csv-output-stream s :header nil :formula-escape t)
                 '("=cmd")))))
     (ok (string= (%lines "\"'=cmd\"") out))))
+
+;;; csv-protocol#7. Wire examples from Python csv.writer(io.StringIO(),
+;;; escapechar="\\") with symbol values supplied as strings and NIL as None.
+
+(deftest writer-portable-floats
+  (ok (string= (%lines "1.5,-2.25,0.125")
+               (encode '(#(1.5d0 -2.25d0 0.125f0)) :header nil)))
+  ;; Scientific notation is fine if it parses outside the Lisp reader.
+  (let ((wire (encode '(#(1.25d20 1.25d-20)) :header nil :quoting :nonnumeric)))
+    (ok (not (find-if (lambda (c) (find c "dDfFsSlL")) wire)))
+    (ok (equalp #(#(1.25d20 1.25d-20))
+                (decode wire :header nil :quoting :nonnumeric)))))
+
+(deftest writer-symbol-values
+  (let ((*print-case* :downcase))
+    (ok (string= (%lines "FOO,MiXeD,T,")
+                 (encode '(#(:foo |MiXeD| t nil)) :header nil)))
+    (ok (string= (%lines "key" "MiXeD")
+                 (encode '((:key |MiXeD|)))))))
+
+(deftest writer-escape-character
+  (let* ((rows '(#("x,\\" "left\\right" "a\"b\\")))
+         (wire (encode rows :header nil :escape-char #\\)))
+    (ok (string= (%lines "\"x,\\\\\",left\\\\right,\"a\"\"b\\\\\"") wire))
+    (ok (equalp (coerce rows 'vector)
+                (decode wire :header nil :escape-char #\\))))
+  (let ((out (with-output-to-string (s)
+               (serdes-protocol:stream-encode-value
+                (make-csv-output-stream s :header nil :escape-char #\\ :double-quote nil)
+                #("a,\"b\\")))))
+    (ok (string= (%lines "\"a,\\\"b\\\\\"") out))))
+
+(deftest writer-single-empty-field
+  (let ((wire (encode '(#("") #(nil)) :header nil)))
+    (ok (string= (%lines "\"\"" "\"\"") wire))
+    (ok (equalp #(#("") #("")) (decode wire :header nil))))
+  (ok (signals (encode '(#("")) :header nil :quoting :none :escape-char #\\)
+               'csv-encode-error)))
+
+(defun %read-rows (reader text &rest options)
+  "Collect the same rows through each public reader."
+  (ecase reader
+    (:document (coerce (apply #'decode text options) 'list))
+    (:stream
+     (with-input-from-string (in text)
+       (let ((stream (apply #'make-csv-input-stream in options)))
+         (loop for row = (serdes-protocol:stream-decode-value stream)
+               until (eq row :eof) collect row))))
+    (:element
+     (let ((parser (apply #'make-csv-event-parser text options)))
+       (unwind-protect
+            (loop for row = (serdes-protocol:parse-next-element parser)
+                  until (eq row :eof) collect row)
+         (serdes-protocol:close-event-parser parser))))))
+
+(deftest-parametrize skip-only-blank-lines
+    ((reader) (:document) (:stream) (:element))
+  (let* ((text (%lines "" "a" "" "\"\"" " " "\"x" "" "y\"" ""))
+         (rows (%read-rows reader text)))
+    (ok (equal (list "" " " (concatenate 'string (%lines "x" "") "y"))
+               (mapcar (lambda (row) (gethash "a" row)) rows))))
+  (ok (equalp '(#("" "")) (%read-rows reader (%lines "," "") :header nil)))
+  (ok (equalp '(#("") #("x"))
+              (%read-rows reader (%lines "" "x") :header nil :skip-blank-lines nil))))
+
+(deftest-parametrize long-mapped-row
+    ((reader) (:document) (:stream) (:element))
+  (let ((text (%lines "a" "1,extra" "2")))
+    (ok (signals (%read-rows reader text) 'csv-parse-error))
+    (let ((rows (handler-bind ((csv-parse-error (lambda (c) (use-value '("fixed") c))))
+                  (%read-rows reader text))))
+      (ok (equal '("fixed" "2") (mapcar (lambda (row) (gethash "a" row)) rows))))
+    (let ((seen nil))
+      (let ((rows (handler-bind ((csv-parse-error (lambda (c) (setf seen c) (continue c))))
+                    (%read-rows reader "1,extra" :header '(:a)))))
+        (ok (and seen (csv-error-message seen)))
+        (ok (equal "1" (gethash "a" (first rows)))))))
+  (ok (equalp '(#("1" "extra")) (%read-rows reader "1,extra" :header nil))))
+
+(deftest-parametrize duplicate-header
+    ((reader) (:document) (:stream) (:element))
+  (let ((text (%lines "a,a" "1,2" "3,4")))
+    (ok (signals (%read-rows reader text) 'csv-parse-error))
+    (let ((rows (handler-bind ((csv-parse-error (lambda (c) (use-value '("a" "b") c))))
+                  (%read-rows reader text))))
+      (ok (equal "1" (gethash "a" (first rows))))
+      (ok (equal "4" (gethash "b" (second rows)))))
+    (let ((seen nil))
+      (let ((rows (handler-bind ((csv-parse-error (lambda (c) (setf seen c) (continue c))))
+                    (%read-rows reader "1,2" :header '(:a "a")))))
+        (ok (and seen (csv-error-message seen)))
+        (ok (equal "2" (gethash "a" (first rows)))))))
+  (let ((row (first (%read-rows reader (%lines "a,A" "1,2")))))
+    (ok (equal "1" (gethash "a" row)))
+    (ok (equal "2" (gethash "A" row)))))
+
+(deftest event-parser-close-ownership
+  ;; Closing a pathname parser before the first pull must release its file.
+  (let* ((path (asdf:system-relative-pathname "csv-protocol" "tests/fixtures/nonnumeric.txt"))
+         (parser (make-csv-event-parser path)))
+    (ok (null (serdes-protocol:close-event-parser parser)))
+    (ok (null (serdes-protocol:close-event-parser parser)))
+    (ok (handler-case (progn (serdes-protocol:parse-next-event parser) nil)
+          (stream-error (c) (not (open-stream-p (stream-error-stream c)))))))
+  (with-input-from-string (in "a,b")
+    (serdes-protocol:with-event-parser (parser in :format :csv)
+      (serdes-protocol:parse-next-event parser))
+    (let ((open (open-stream-p in)))
+      (ok open))))
+
+(deftest event-parser-field-limit
+  (serdes-protocol:with-event-parser (parser (%lines "h" "\"a\"\"b\"") :format :csv
+                                                                       :max-string-length 3)
+    (ok (equal "a\"b" (gethash "h" (serdes-protocol:parse-next-element parser)))))
+  (serdes-protocol:with-event-parser (parser "long,name" :format :csv :max-string-length 3)
+    (ok (signals (serdes-protocol:parse-next-event parser) 'csv-parse-error)))
+  (with-input-from-string (in (%lines "h" "abcdef"))
+    (serdes-protocol:with-event-parser (parser in :format :csv :max-string-length 3)
+      (ok (eq :header (serdes-protocol:parse-next-event parser)))
+      (ok (signals (serdes-protocol:parse-next-event parser) 'csv-parse-error))
+      (let ((next (read-char in nil nil)))
+        (ok (eql #\e next)))))
+  (ok (signals (%read-rows :element "1234" :header nil :quoting :nonnumeric
+                           :max-string-length 3)
+               'csv-parse-error)))
