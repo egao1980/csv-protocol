@@ -145,6 +145,9 @@
 (defun read-csv-record (stream dialect &key (skip-blank-lines t) max-string-length)
   "Read one record from STREAM.
    Returns a list of (string . quoted-p), :eof, or :skip."
+  ;; A buffered character may survive CLOSE on some implementations.
+  (unless (open-stream-p stream)
+    (error 'stream-error :stream stream))
   (restart-case
       (%read-csv-record stream dialect skip-blank-lines max-string-length)
     (use-value (value)
@@ -165,6 +168,14 @@ longer digit strings cost quadratic time.")
 
 (defun %digits-end (string start)
   (or (position-if-not #'digit-char-p string :start start) (length string)))
+
+(defun %decimal-double (magnitude)
+  ;; ABCL can round a rational straight to zero in the subnormal range.
+  ;; Round once in units of the smallest positive double instead.
+  (if (< magnitude (rational least-positive-normalized-double-float))
+      (* (round magnitude (rational least-positive-double-float))
+         least-positive-double-float)
+      (float magnitude 1.0d0)))
 
 (defun %try-number (string)
   "STRING (spaces and tabs trimmed) as an integer ([+-]digits) or a
@@ -220,7 +231,7 @@ give NIL."
               ;; (about 4.9d-324 to 1.8d308) leave the text as it is.
               ((or (> order 309) (< order -323)) nil)
               (t
-               (let ((value (handler-case (float (* mantissa (expt 10 scale)) 1.0d0)
+               (let ((value (handler-case (%decimal-double (* mantissa (expt 10 scale)))
                               (arithmetic-error () nil))))
                  (and value
                       (/= value 0)
