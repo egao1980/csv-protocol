@@ -4,6 +4,8 @@
   (:export #:csv-error
            #:csv-encode-error
            #:csv-parse-error
+           #:csv-duplicate-header
+           #:csv-long-row
            #:csv-error-message
 
            #:csv-dialect
