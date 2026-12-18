@@ -148,46 +148,94 @@ rows are never read as plists."
     (values names row-list emit-header plists)))
 
 (defun %header-names-from-record (record dialect)
-  (mapcar (lambda (field) (%field-string (coerce-field field dialect))) record))
+  ;; Preserve the key spelling even when the writer formats numbers differently.
+  (mapcar (lambda (field)
+            (let ((value (coerce-field field dialect)))
+              (if (stringp value) value (princ-to-string value))))
+          record))
 
-(defun %row-from-values (values header-names)
-  (if header-names
-      (let ((table (make-hash-table :test #'equal)))
-        (loop for key in header-names
+(defun %first-duplicate (names)
+  (let ((seen (make-hash-table :test #'equal)))
+    (dolist (name names)
+      (when (gethash name seen)
+        (return name))
+      (setf (gethash name seen) t))))
+
+(defun %read-replacement-list ()
+  (format *query-io* "Replacement list: ")
+  (force-output *query-io*)
+  (list (read *query-io*)))
+
+(defun %proper-list-p (value)
+  (handler-case (and (listp value) (list-length value))
+    (type-error () nil)))
+
+(defun %accept-header (names)
+  (loop for duplicate = (%first-duplicate names)
+        unless duplicate return names
+        do (restart-case
+               (error 'csv-duplicate-header
+                      :message (format nil "Duplicate header name ~S" duplicate))
+             (use-value (replacement)
+               :report "Supply new header names for this and following rows"
+               :interactive %read-replacement-list
+               (unless (and (%proper-list-p replacement) (every #'stringp replacement))
+                 (error 'csv-parse-error :message "Expected a list of header strings"))
+               (setf names replacement))
+             (continue ()
+               :report "Keep the last value for each repeated key"
+               (return names)))))
+
+(defun %accept-fields (fields width)
+  (loop for count = (length fields)
+        while (> count width)
+        do (restart-case
+               (error 'csv-long-row
+                      :message (format nil "Row has ~D fields for ~D names" count width))
+             (use-value (replacement)
+               :report "Supply replacement fields for this row"
+               :interactive %read-replacement-list
+               (unless (%proper-list-p replacement)
+                 (error 'csv-parse-error :message "Expected a list of field values"))
+               (setf fields replacement))
+             (continue ()
+               :report "Discard surplus fields for this row"
+               (return fields)))
+        finally (return fields)))
+
+(defun %make-row-mapper (names)
+  (let* ((keys (%accept-header names))
+         (width (length keys)))
+    (lambda (fields)
+      (let ((values (%accept-fields fields width))
+            (row (make-hash-table :test #'equal)))
+        (loop for key in keys
               for value in values
-              do (setf (gethash key table) value))
-        table)
-      (coerce values 'vector)))
+              do (setf (gethash key row) value))
+        row))))
 
-(defun %read-all-records (stream dialect)
+(defun %row-from-values (values mapper)
+  (if mapper (funcall mapper values) (coerce values 'vector)))
+
+(defun %read-all-records (stream dialect skip-blank-lines)
   (let ((acc nil))
     (loop
-      (let ((record (read-csv-record stream dialect)))
+      (let ((record (read-csv-record stream dialect :skip-blank-lines skip-blank-lines)))
         (cond
           ((eq record :eof) (return (nreverse acc)))
           ((eq record :skip))
           (t (push record acc)))))))
 
 (defun %records-to-document (records header dialect)
-  (cond
-    ((null records)
-     #())
-    ((null header)
-     (map 'vector
-          (lambda (record) (coerce (coerce-record record dialect) 'vector))
-          records))
-    ((%explicit-header-p header)
-     (let ((names (mapcar #'%key-string (coerce header 'list))))
-       (map 'vector
-            (lambda (record)
-              (%row-from-values (coerce-record record dialect) names))
-            records)))
-    (t
-     (let ((names (%header-names-from-record (first records) dialect)))
-       (map 'vector
-            (lambda (record)
-              (%row-from-values (coerce-record record dialect) names))
-            (rest records))))))
+  (let ((mapper (when (and records header)
+                  (%make-row-mapper
+                   (if (%explicit-header-p header)
+                       (map 'list #'%key-string header)
+                       (%header-names-from-record (pop records) dialect))))))
+    (map 'vector
+         (lambda (record)
+           (%row-from-values (coerce-record record dialect) mapper))
+         records)))
 
 (defun %resolve-for-call (backend dialect overrides)
   (apply #'resolve-csv-dialect
@@ -236,7 +284,7 @@ CSV-DIALECT-FORMULA-ESCAPE)."
             (with-output-to-string (out)
               (write-doc out)))))))
 
-(defun decode (source &key dialect
+(defun decode (source &key dialect (skip-blank-lines t)
                         (header (if *csv-backend* (csv-backend-header *csv-backend*) t))
                         (delimiter nil delimiter-p)
                         (quote-char nil quote-char-p)
@@ -245,7 +293,9 @@ CSV-DIALECT-FORMULA-ESCAPE)."
                         (skip-initial-space nil skip-initial-space-p)
                         (line-terminator nil line-terminator-p)
                         (quoting nil quoting-p))
-  "Decode SOURCE (string, octets, stream, or pathname) to a vector of rows."
+  "Decode SOURCE (string, octets, stream, or pathname) to a vector of rows.
+SKIP-BLANK-LINES defaults to T. NIL reads an empty line as one empty field.
+Mapped rows signal CSV-DUPLICATE-HEADER or CSV-LONG-ROW before losing data."
   (let* ((overrides (append (when delimiter-p (list :delimiter delimiter))
                             (when quote-char-p (list :quote-char quote-char))
                             (when escape-char-p (list :escape-char escape-char))
@@ -259,7 +309,7 @@ CSV-DIALECT-FORMULA-ESCAPE)."
      source
      (lambda (in)
        (skip-utf8-bom in)
-       (%records-to-document (%read-all-records in dialect) header dialect)))))
+       (%records-to-document (%read-all-records in dialect skip-blank-lines) header dialect)))))
 
 (defun encode-to-octets (value &rest args &key &allow-other-keys)
   "UTF-8 octets of (ENCODE VALUE …)."

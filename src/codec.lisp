@@ -30,7 +30,7 @@
   (or (read-char stream nil nil)
       (error 'csv-parse-error :message "truncated escape at end of input")))
 
-(defun %read-csv-record (stream dialect)
+(defun %read-csv-record (stream dialect skip-blank-lines max-string-length)
   (let* ((delimiter (csv-dialect-delimiter dialect))
          (quote-char (csv-dialect-quote-char dialect))
          (escape-char (csv-dialect-escape-char dialect))
@@ -45,6 +45,9 @@
                (setf (fill-pointer buf) 0
                      quoted-p nil))
              (add (c)
+               (when (and max-string-length (>= (fill-pointer buf) max-string-length))
+                 (error 'csv-parse-error
+                        :message (format nil "Field exceeds ~D characters" max-string-length)))
                (vector-push-extend c buf))
              (finish-field ()
                (setf fields (%push-field fields buf quoted-p))
@@ -56,14 +59,17 @@
         (let ((c (read-char stream nil nil)))
           (unless c
             (return
-              (cond
-                ((eq state :in-quoted)
-                 (error 'csv-parse-error :message "unclosed quoted field"))
-                ((and (not saw-char) (null fields))
-                 :eof)
-                (t
-                 (finish-field)
-                 (finish-record)))))
+             (cond
+               ((eq state :in-quoted)
+                (error 'csv-parse-error :message "unclosed quoted field"))
+               ((and (not saw-char) (null fields))
+                :eof)
+               (t
+                (finish-field)
+                (finish-record)))))
+          (when (and skip-blank-lines (not saw-char) (%record-terminator-p c))
+            (%consume-record-terminator stream c)
+            (return :skip))
           (setf saw-char t)
           (case state
             (:field-start
@@ -136,11 +142,11 @@
              value))
     (t (error 'csv-parse-error :message "use-value expects a list of fields"))))
 
-(defun read-csv-record (stream dialect)
+(defun read-csv-record (stream dialect &key (skip-blank-lines t) max-string-length)
   "Read one record from STREAM.
    Returns a list of (string . quoted-p), :eof, or :skip."
   (restart-case
-      (%read-csv-record stream dialect)
+      (%read-csv-record stream dialect skip-blank-lines max-string-length)
     (use-value (value)
       :report "Use a supplied record (list of strings) instead"
       :interactive (lambda ()
@@ -235,6 +241,16 @@ give NIL."
   (cond
     ((stringp value) value)
     ((null value) "")
+    ((symbolp value) (symbol-name value))
+    ((floatp value)
+     ;; With matching precision the printer uses a decimal or an E exponent.
+     (let ((*read-default-float-format*
+             (etypecase value
+               (single-float 'single-float)
+               (double-float 'double-float)
+               (short-float 'short-float)
+               (long-float 'long-float))))
+       (princ-to-string value)))
     (t (princ-to-string value))))
 
 (defun %needs-minimal-quote-p (string dialect)
@@ -242,7 +258,8 @@ give NIL."
         (quote-char (csv-dialect-quote-char dialect)))
     (loop for c across string
           thereis (or (char= c delimiter)
-                      (and quote-char (char= c quote-char))
+                      (and quote-char (char= c quote-char) (csv-dialect-double-quote dialect))
+                      (find c (csv-dialect-line-terminator dialect))
                       (char= c #\Newline)
                       (char= c #\Return)))))
 
@@ -262,7 +279,7 @@ starts with = + - @ Tab or CR (OWASP CSV Injection)."
               (find (char string 0)
                     (coerce (list #\= #\+ #\- #\@ #\Tab #\Return) 'string))))))
 
-(defun write-csv-field (stream value dialect)
+(defun write-csv-field (stream value dialect &optional sole-field)
   (let* ((formula (and (csv-dialect-formula-escape dialect)
                        (%formula-field-p value)))
          (string (if formula
@@ -271,33 +288,29 @@ starts with = + - @ Tab or CR (OWASP CSV Injection)."
          (quote-char (csv-dialect-quote-char dialect))
          (escape-char (csv-dialect-escape-char dialect))
          (double-quote (csv-dialect-double-quote dialect))
-         (delimiter (csv-dialect-delimiter dialect)))
-    (cond
-      ((or (and formula quote-char (not (eq (csv-dialect-quoting dialect) :none)))
-           (%quote-field-p value string dialect))
-       (write-char quote-char stream)
-       (loop for c across string
-             do (cond
-                  ((and quote-char (char= c quote-char) double-quote)
-                   (write-char quote-char stream)
-                   (write-char quote-char stream))
-                  ((and quote-char (char= c quote-char) escape-char)
-                   (write-char escape-char stream)
-                   (write-char c stream))
-                  (t
-                   (write-char c stream))))
-       (write-char quote-char stream))
-      ((eq (csv-dialect-quoting dialect) :none)
-       (loop for c across string
-             do (when (or (char= c delimiter)
-                          (and quote-char (char= c quote-char))
-                          (char= c #\Newline)
-                          (char= c #\Return)
-                          (and escape-char (char= c escape-char)))
-                  (write-char escape-char stream))
-                (write-char c stream)))
-      (t
-       (write-string string stream)))))
+         (no-quotes (eq (csv-dialect-quoting dialect) :none))
+         (single-empty (and sole-field (zerop (length string))))
+         (quoted (or single-empty (and formula (not no-quotes))
+                     (%quote-field-p value string dialect))))
+    (when (and single-empty no-quotes)
+      (error 'csv-encode-error :message "A single empty field requires quoting"))
+    (when quoted (write-char quote-char stream))
+    (loop for c across string
+          do (cond
+               ((eql c escape-char)
+                (write-char c stream))
+               ((eql c quote-char)
+                (cond
+                  ((and quoted double-quote) (write-char quote-char stream))
+                  (escape-char (write-char escape-char stream))
+                  (t (error 'csv-encode-error :message "Embedded quote requires an escape character"))))
+               ((and no-quotes
+                     (or (char= c (csv-dialect-delimiter dialect))
+                         (%record-terminator-p c)
+                         (find c (csv-dialect-line-terminator dialect))))
+                (write-char escape-char stream)))
+             (write-char c stream))
+    (when quoted (write-char quote-char stream))))
 
 (defun write-csv-record (stream fields dialect)
   (let ((first t))
@@ -305,6 +318,6 @@ starts with = + - @ Tab or CR (OWASP CSV Injection)."
       (unless first
         (write-char (csv-dialect-delimiter dialect) stream))
       (setf first nil)
-      (write-csv-field stream field dialect))
+      (write-csv-field stream field dialect (null (rest fields))))
     (write-string (csv-dialect-line-terminator dialect) stream))
   (values))
